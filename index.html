@@ -2,18 +2,38 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>Ring Station Walk</title>
 <style>
   html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font: 13px/1.45 system-ui, sans-serif; color: #e8e4f0; }
   canvas { display: block; }
   #hud { position: fixed; left: 12px; top: 10px; pointer-events: none; text-shadow: 0 1px 2px #000; white-space: pre; opacity: .85; }
   #help { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(8,4,18,.55); cursor: pointer; }
-  #help div { max-width: 460px; padding: 22px 26px; background: rgba(20,12,36,.88); border: 1px solid #4a3a6a; border-radius: 10px; }
+  #help div { max-width: 460px; max-height: 88vh; overflow: auto; box-sizing: border-box; margin: 0 12px; padding: 22px 26px; background: rgba(20,12,36,.88); border: 1px solid #4a3a6a; border-radius: 10px; }
   #help h1 { margin: 0 0 6px; font-size: 20px; font-weight: 600; }
   #help table { border-collapse: collapse; margin: 10px 0; }
   #help td { padding: 2px 14px 2px 0; vertical-align: top; }
   #help td:first-child { color: #ffb070; white-space: nowrap; }
+  body.touch, body.touch canvas { touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  #touch { display: none; }
+  body.touch #touch { display: block; }
+  body.touch #hud { font-size: 11px; top: max(6px, env(safe-area-inset-top)); }
+  .joy { position: fixed; left: max(18px, env(safe-area-inset-left)); bottom: max(22px, env(safe-area-inset-bottom)); width: 130px; height: 130px;
+    border-radius: 50%; background: rgba(255,255,255,.08); border: 2px solid rgba(255,255,255,.28); }
+  .joy i { position: absolute; left: 50%; top: 50%; width: 56px; height: 56px; margin: -28px 0 0 -28px; border-radius: 50%;
+    background: rgba(255,255,255,.35); border: 2px solid rgba(255,255,255,.6); }
+  .tb { position: fixed; display: flex; gap: 10px; }
+  .tb.br { right: max(18px, env(safe-area-inset-right)); bottom: max(22px, env(safe-area-inset-bottom)); flex-direction: column; align-items: flex-end; }
+  .tb.tr { right: max(10px, env(safe-area-inset-right)); top: max(8px, env(safe-area-inset-top)); }
+  .tb button { min-width: 52px; height: 52px; padding: 0 12px; border-radius: 26px; border: 2px solid rgba(255,255,255,.4);
+    background: rgba(20,12,36,.45); color: #fff; font: 600 14px system-ui, sans-serif; }
+  .tb.tr button { min-width: 40px; height: 40px; font-size: 12px; border-radius: 20px; }
+  .tb button.on { background: rgba(255,176,112,.55); border-color: #ffb070; }
+  .tb .fly { display: none; }
+  body.flying .tb .fly { display: inline-block; }
+  .help-touch { display: none; }
+  body.touch .help-touch { display: block; }
+  body.touch .help-keys { display: none; }
   #load { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); padding: 6px 12px; background: rgba(20,12,36,.85); border-radius: 6px; }
 </style>
 <script type="importmap">
@@ -27,10 +47,30 @@
 <body>
 <div id="hud"></div>
 <div id="load">loading…</div>
+<div id="touch">
+  <div class="joy" id="joy"><i id="knob"></i></div>
+  <div class="tb br">
+    <button class="fly" id="bUp">▲</button>
+    <button class="fly" id="bDown">▼</button>
+    <button id="bJump">Jump</button>
+    <button id="bFly">Fly</button>
+  </div>
+  <div class="tb tr">
+    <button id="bReset">⟲</button>
+    <button id="bSpin" class="on">Spin</button>
+    <button id="bNight">Night</button>
+    <button id="bHelp">?</button>
+  </div>
+</div>
 <div id="help"><div>
   <h1>Ring Station</h1>
-  Click to walk. Gravity points away from the ring's axis, so you can walk all the way round.
-  <table>
+  <span class="help-keys">Click to walk.</span> Gravity points away from the ring's axis, so you can walk all the way round.
+  <p class="help-touch" style="margin:10px 0 0">
+    Left stick: walk (push to the edge to run). Drag anywhere else: look.<br>
+    Buttons: <b>Jump</b>, <b>Fly</b> (then ▲ ▼ to rise and sink), <b>⟲</b> back to the start, <b>Spin</b>, <b>Night</b>.<br>
+    <span style="opacity:.7">Tap to start. Landscape works best.</span>
+  </p>
+  <table class="help-keys">
     <tr><td>W A S D</td><td>walk (Shift: run)</td></tr>
     <tr><td>mouse</td><td>look (or drag, if the pointer isn't captured)</td></tr>
     <tr><td>Space</td><td>jump</td></tr>
@@ -42,7 +82,7 @@
     <tr><td>O</td><td>spin on/off: Earth and the stars swing round once every 100 s (the sun stays put on the spin axis)</td></tr>
     <tr><td>Esc</td><td>release the mouse, show this help</td></tr>
   </table>
-  <span style="opacity:.7">Click anywhere to start.</span>
+  <span class="help-keys" style="opacity:.7">Click anywhere to start.</span>
 </div></div>
 <script type="module">
 import * as THREE from 'three';
@@ -562,7 +602,8 @@ window.ring = { THREE, scene, renderer, camera, bloom, U };      // for tinkerin
 // ------------------------------------------------------------------ lights
 const sun = new THREE.DirectionalLight(0xffffff, 2.6);
 sun.castShadow = true;
-sun.shadow.mapSize.set(2048, 2048);
+const MOBILE = matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window;
+sun.shadow.mapSize.setScalar(MOBILE ? 1024 : 2048);
 Object.assign(sun.shadow.camera, { left: -90, right: 90, top: 90, bottom: -90, near: 1, far: 1600 });
 sun.shadow.bias = -0.0004;
 sun.shadow.normalBias = 0.04;
@@ -573,7 +614,7 @@ const SUN_DIR = new THREE.Vector3(-1, 0, 0);
 // design/04-power.md: a mirror at the hub sends light straight down from the axis, so streets and roofs get light too
 const mirror = new THREE.DirectionalLight(0xffffff, 0.7);
 mirror.castShadow = true;
-mirror.shadow.mapSize.set(2048, 2048);
+mirror.shadow.mapSize.setScalar(MOBILE ? 1024 : 2048);
 Object.assign(mirror.shadow.camera, { left: -90, right: 90, top: 90, bottom: -90, near: 1, far: 1600 });
 mirror.shadow.bias = -0.0004;
 mirror.shadow.normalBias = 0.04;
@@ -630,12 +671,64 @@ const look = (dx, dy) => {
 };
 $('help').addEventListener('click', () => {
   $('help').style.display = 'none';
-  renderer.domElement.requestPointerLock?.();
+  if (!document.body.classList.contains('touch')) renderer.domElement.requestPointerLock?.()?.catch?.(() => {});
 });
-renderer.domElement.addEventListener('mousedown', () => { dragging = true; if (!document.pointerLockElement) renderer.domElement.requestPointerLock?.(); });
+renderer.domElement.addEventListener('mousedown', () => { dragging = true; if (!document.pointerLockElement && !document.body.classList.contains('touch')) renderer.domElement.requestPointerLock?.()?.catch?.(() => {}); });
 addEventListener('mouseup', () => { dragging = false; });
 addEventListener('mousemove', (e) => { if (document.pointerLockElement || dragging) look(e.movementX, e.movementY); });
 document.addEventListener('pointerlockchange', () => { if (!document.pointerLockElement && !dragging) $('help').style.display = 'flex'; });
+
+// ------------------------------------------------------------------ touch controls (phones, tablets)
+const touch = { x: 0, y: 0, up: false, down: false };
+const isTouch = matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window;
+if (isTouch) {
+  document.body.classList.add('touch');
+  const joy = $('joy'), knob = $('knob');
+  let joyId = null, lookId = null, lx = 0, ly = 0;
+  const setKnob = (t) => {
+    const r = joy.getBoundingClientRect(), cx = r.left + r.width / 2, cy = r.top + r.height / 2, R0 = r.width / 2;
+    let dx = (t.clientX - cx) / R0, dy = (t.clientY - cy) / R0;
+    const m = Math.hypot(dx, dy);
+    if (m > 1) { dx /= m; dy /= m; }
+    touch.x = dx; touch.y = -dy;
+    knob.style.transform = `translate(${dx * R0 * .7}px, ${dy * R0 * .7}px)`;
+  };
+  joy.addEventListener('touchstart', (e) => { e.preventDefault(); const t = e.changedTouches[0]; joyId = t.identifier; setKnob(t); }, { passive: false });
+  // looking: any touch on the open screen (not on the stick or a button)
+  renderer.domElement.addEventListener('touchstart', (e) => {
+    e.preventDefault();
+    if (lookId === null) { const t = e.changedTouches[0]; lookId = t.identifier; lx = t.clientX; ly = t.clientY; }
+  }, { passive: false });
+  addEventListener('touchmove', (e) => {
+    for (const t of e.changedTouches) {
+      if (t.identifier === joyId) setKnob(t);
+      else if (t.identifier === lookId) { look((t.clientX - lx) * 1.6, (t.clientY - ly) * 1.6); lx = t.clientX; ly = t.clientY; }
+    }
+    e.preventDefault();
+  }, { passive: false });
+  const end = (e) => {
+    for (const t of e.changedTouches) {
+      if (t.identifier === joyId) { joyId = null; touch.x = touch.y = 0; knob.style.transform = ''; }
+      if (t.identifier === lookId) lookId = null;
+    }
+  };
+  addEventListener('touchend', end);
+  addEventListener('touchcancel', end);
+  const btn = (id, fn) => $(id).addEventListener('touchstart', (e) => { e.preventDefault(); e.stopPropagation(); fn(); }, { passive: false });
+  const hold = (id, k) => {
+    $(id).addEventListener('touchstart', (e) => { e.preventDefault(); touch[k] = true; }, { passive: false });
+    $(id).addEventListener('touchend', () => { touch[k] = false; });
+  };
+  btn('bJump', () => { if (!player.fly && player.grounded) player.vUp = 4.2; });
+  btn('bFly', () => { player.fly = !player.fly; player.vUp = 0; $('bFly').classList.toggle('on', player.fly); document.body.classList.toggle('flying', player.fly); });
+  hold('bUp', 'up');
+  hold('bDown', 'down');
+  btn('bReset', () => { resetToPainting(); });
+  btn('bSpin', () => { spinOn = !spinOn; $('bSpin').classList.toggle('on', spinOn); });
+  btn('bNight', () => { dimTarget = 1 - dimTarget; $('bNight').classList.toggle('on', dimTarget > 0); });
+  btn('bHelp', () => { $('help').style.display = 'flex'; });
+  $('help').addEventListener('touchend', (e) => { e.preventDefault(); $('help').style.display = 'none'; });
+}
 
 // ------------------------------------------------------------------ collision against the nearby sectors
 const ray = new THREE.Raycaster();
@@ -668,18 +761,19 @@ function step(dt) {
   player.fwd.addScaledVector(up, -player.fwd.dot(up)).normalize();     // keep heading tangent as "up" turns
   const right = new THREE.Vector3().crossVectors(player.fwd, up).normalize();
   const view = player.fwd.clone().multiplyScalar(Math.cos(player.pitch)).addScaledVector(up, Math.sin(player.pitch));
-  const ix = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0), iz = (keys.KeyW || keys.ArrowUp ? 1 : 0) - (keys.KeyS || keys.ArrowDown ? 1 : 0);
-  const run = keys.ShiftLeft || keys.ShiftRight;
+  const ix = THREE.MathUtils.clamp((keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0) + touch.x, -1, 1);
+  const iz = THREE.MathUtils.clamp((keys.KeyW || keys.ArrowUp ? 1 : 0) - (keys.KeyS || keys.ArrowDown ? 1 : 0) + touch.y, -1, 1);
+  const run = keys.ShiftLeft || keys.ShiftRight || Math.hypot(touch.x, touch.y) > .92;   // stick pushed to the edge: run
 
   if (player.fly) {
     const sp = player.flySpeed * (run ? 4 : 1) * dt;
-    const iy = (keys.KeyE ? 1 : 0) - (keys.KeyQ ? 1 : 0);
+    const iy = (keys.KeyE || touch.up ? 1 : 0) - (keys.KeyQ || touch.down ? 1 : 0);
     player.foot.addScaledVector(view, iz * sp).addScaledVector(right, ix * sp).addScaledVector(up, iy * sp);
   } else {
     const sp = (run ? 9 : 3.2) * dt;
     const mv = new THREE.Vector3().addScaledVector(player.fwd, iz).addScaledVector(right, ix);
     if (mv.lengthSq() > 0) {
-      mv.normalize().multiplyScalar(sp);
+      mv.multiplyScalar(sp / Math.max(1, mv.length()));            // analog stick: partial push walks slower
       const solid = nearby('solid');
       for (let it = 0; it < 2 && mv.lengthSq() > 1e-8; it++) {           // slide along walls
         const len = mv.length(), dir = mv.clone().divideScalar(len);
@@ -743,7 +837,7 @@ function lod() {
   const e = camera.position;
   for (const S of sectors) if (S) for (const m of S.meshes) {
     if (!DETAIL.has(m.userData.mat)) continue;
-    m.visible = m.geometry.boundingSphere.center.clone().multiplyScalar(m.scale.x).add(m.position).distanceTo(e) < 1200 + m.geometry.boundingSphere.radius * m.scale.x;
+    m.visible = m.geometry.boundingSphere.center.clone().multiplyScalar(m.scale.x).add(m.position).distanceTo(e) < (MOBILE ? 700 : 1200) + m.geometry.boundingSphere.radius * m.scale.x;
   }
 }
 

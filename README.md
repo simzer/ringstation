@@ -31,6 +31,9 @@ data files from `file://`.) three.js and three-mesh-bvh load from the jsDelivr C
 | [ ] | exposure − / + |
 | B | bloom on/off |
 
+On phones and tablets: the left stick walks (push it to the edge to run), dragging anywhere else looks, and
+on-screen buttons jump, fly (▲ ▼ to rise and sink), reset the view, and toggle spin and night. Landscape works best.
+
 Gravity points away from the ring's axis, so you can walk all the way round.
 
 ## What is in it
