@@ -1,0 +1,991 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ring Station Walk</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font: 13px/1.45 system-ui, sans-serif; color: #e8e4f0; }
+  canvas { display: block; }
+  #hud { position: fixed; left: 12px; top: 10px; pointer-events: none; text-shadow: 0 1px 2px #000; white-space: pre; opacity: .85; }
+  #help { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(8,4,18,.55); cursor: pointer; }
+  #help div { max-width: 460px; padding: 22px 26px; background: rgba(20,12,36,.88); border: 1px solid #4a3a6a; border-radius: 10px; }
+  #help h1 { margin: 0 0 6px; font-size: 20px; font-weight: 600; }
+  #help table { border-collapse: collapse; margin: 10px 0; }
+  #help td { padding: 2px 14px 2px 0; vertical-align: top; }
+  #help td:first-child { color: #ffb070; white-space: nowrap; }
+  #load { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); padding: 6px 12px; background: rgba(20,12,36,.85); border-radius: 6px; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/",
+  "three-mesh-bvh": "https://cdn.jsdelivr.net/npm/three-mesh-bvh@0.8.3/build/index.module.js"
+} }
+</script>
+</head>
+<body>
+<div id="hud"></div>
+<div id="load">loading…</div>
+<div id="help"><div>
+  <h1>Ring Station</h1>
+  Click to walk. Gravity points away from the ring's axis, so you can walk all the way round.
+  <table>
+    <tr><td>W A S D</td><td>walk (Shift: run)</td></tr>
+    <tr><td>mouse</td><td>look (or drag, if the pointer isn't captured)</td></tr>
+    <tr><td>Space</td><td>jump</td></tr>
+    <tr><td>F</td><td>fly mode on/off — E / Q up / down, wheel: speed</td></tr>
+    <tr><td>P</td><td>back to the painting's camera spot</td></tr>
+    <tr><td>[ ]</td><td>exposure − / +</td></tr>
+    <tr><td>B</td><td>bloom on/off</td></tr>
+    <tr><td>N</td><td>night: the vault's electrochromic film darkens the sky (and back)</td></tr>
+    <tr><td>O</td><td>spin on/off: Earth and the stars swing round once every 100 s (the sun stays put on the spin axis)</td></tr>
+    <tr><td>Esc</td><td>release the mouse, show this help</td></tr>
+  </table>
+  <span style="opacity:.7">Click anywhere to start.</span>
+</div></div>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { computeBoundsTree, acceleratedRaycast } from 'three-mesh-bvh';
+THREE.BufferGeometry.prototype.computeBoundsTree = computeBoundsTree;
+THREE.Mesh.prototype.raycast = acceleratedRaycast;
+
+const $ = (id) => document.getElementById(id);
+const DATA = 'data/';
+
+// ------------------------------------------------------------------ renderer, scene
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+renderer.setPixelRatio(1);
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.AgXToneMapping;
+renderer.toneMappingExposure = 1.0;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFShadowMap;
+renderer.shadowMap.autoUpdate = false;     // re-rendered only after the player has moved a few metres
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = null;                  // the stars are drawn first, in their own pass
+scene.fog = new THREE.Fog(new THREE.Color(0.55, 0.36, 0.42).multiplyScalar(0.2), 30, 26000);   // ~25 % haze at 6.5 km, like the render's mist
+const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.3, 7000);   // the ring is 5 km across
+const starScene = new THREE.Scene(), starCam = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 1, 200);
+starScene.background = new THREE.Color(0, 0, 0);
+
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(starScene, starCam));
+// Shimmer: the sunlit water layer convects (warm water rises towards the axis), and its slightly varying refractive
+// index makes the sky ripple slowly, like air over a hot road. Cells are fixed to the station (built from the
+// view direction), so the ripples stay on the vault when you turn your head.
+const shimmer = new ShaderPass({
+  uniforms: { tDiffuse: { value: null }, uT: { value: 0 }, uInvProj: { value: new THREE.Matrix4() },
+              uCamRot: { value: new THREE.Matrix4() }, uAmp: { value: 0.0016 } },
+  vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.); }',
+  fragmentShader: `uniform sampler2D tDiffuse; uniform float uT, uAmp; uniform mat4 uInvProj, uCamRot; varying vec2 vUv;
+    float h(vec3 p){ p = fract(p*.1031); p += dot(p, p.zyx+31.32); return fract((p.x+p.y)*p.z); }
+    float vn(vec3 p){ vec3 i=floor(p), f=fract(p); f=f*f*(3.-2.*f);
+      return mix(mix(mix(h(i),h(i+vec3(1,0,0)),f.x),mix(h(i+vec3(0,1,0)),h(i+vec3(1,1,0)),f.x),f.y),
+                 mix(mix(h(i+vec3(0,0,1)),h(i+vec3(1,0,1)),f.x),mix(h(i+vec3(0,1,1)),h(i+vec3(1,1,1)),f.x),f.y),f.z); }
+    void main(){
+      vec4 v = uInvProj * vec4(vUv*2.-1., 1., 1.);
+      vec3 d = normalize((uCamRot * vec4(v.xyz/v.w, 0.)).xyz);        // view direction in station axes
+      vec3 p = d*55. + vec3(0., uT*.06, uT*.045);                     // ~1 deg convection cells, drifting slowly
+      vec2 o = vec2(vn(p) + .5*vn(p*2.1+9.) - .75, vn(p+31.) + .5*vn(p*2.1+17.) - .75);
+      gl_FragColor = texture2D(tDiffuse, vUv + o * uAmp * vec2(1., 1.)); }`,
+});
+composer.addPass(shimmer);
+const mainPass = new RenderPass(scene, camera);
+mainPass.clear = false;
+mainPass.clearDepth = true;     // keep the sky's colour but not its depth: Earth's sphere must not hide the city
+composer.addPass(mainPass);
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth / 2, innerHeight / 2), 0.12, 0.1, 4.0);   // only the neon, trails, lit windows
+renderer.info.autoReset = false;         // the composer's passes would otherwise reset the counters
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  starCam.aspect = camera.aspect;
+  starCam.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  composer.setSize(innerWidth, innerHeight);
+});
+
+// environment: dusky violet ambient (the render's world colour) with a few warm city glows, orientation-free
+{
+  const pm = new THREE.PMREMGenerator(renderer);
+  const es = new THREE.Scene();
+  const sky = new THREE.Mesh(new THREE.SphereGeometry(10, 48, 24), new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    vertexShader: 'varying vec3 d; void main(){ d = normalize(position); gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.); }',
+    fragmentShader: `varying vec3 d;
+      float h(vec3 p){ p = fract(p*.1031); p += dot(p, p.zyx+31.32); return fract((p.x+p.y)*p.z); }
+      float vn(vec3 p){ vec3 i=floor(p), f=fract(p); f=f*f*(3.-2.*f);
+        return mix(mix(mix(h(i),h(i+vec3(1,0,0)),f.x),mix(h(i+vec3(0,1,0)),h(i+vec3(1,1,0)),f.x),f.y),
+                   mix(mix(h(i+vec3(0,0,1)),h(i+vec3(1,0,1)),f.x),mix(h(i+vec3(0,1,1)),h(i+vec3(1,1,1)),f.x),f.y),f.z); }
+      void main(){ float n = vn(d*3.)*.6 + vn(d*7.)*.4;
+        vec3 c = vec3(.2,.24,.3)*.3 + vec3(1.,.8,.6)*pow(n,4.)*.15;          // light bounced round the city + Earth's glow
+        gl_FragColor = vec4(c,1.); }`,
+  }));
+  es.add(sky);
+  scene.environment = pm.fromScene(es, 0.02).texture;
+  scene.environmentIntensity = 1.0;
+}
+
+// ------------------------------------------------------------------ materials (GLSL ports of build_station.py's node trees)
+const U = { uEmis: { value: 0.6 } };
+// design/05-vault-and-sky.md: the balanced vault - glass masonry that rests on the air, no ribs, no cables. The
+// only lines are hairline seams between glass blocks (~3 x 3 m face, 2 m thick), laid in courses along the ring like
+// brick courses, each course offset by half a block (running bond). uv.y = metres along the ring, uv.x = profile
+// segment index (96 chords of the Blender mesh), turned into arc length with a table of the chords' running lengths.
+const ARC_U = (() => {
+  const a = 160, b = 105, n = 96, t = [0];
+  for (let j = 0; j < n; j++) {
+    const p0 = 2 * Math.PI * j / n, p1 = 2 * Math.PI * (j + 1) / n;
+    t.push(t[j] + Math.hypot(a * (Math.cos(p1) - Math.cos(p0)), b * (Math.sin(p1) - Math.sin(p0))));
+  }
+  const courses = Math.round(t[n] / 3);          // a whole number of 3 m courses round the profile
+  return { uArc: { value: t }, uCourse: { value: t[n] / courses } };
+})();
+const VAULT_GLSL = `uniform float uArc[97]; uniform float uCourse;
+float arcU(float u){ float j = clamp(floor(u), 0., 95.); int i = int(j); return mix(uArc[i], uArc[i+1], u - j); }
+// hairline seams of the block courses: 1 on a seam, anti-aliased, fading out once blocks shrink towards a pixel
+float masonrySeams(vec2 uv, float block, float fade){
+  float sa = arcU(uv.x);
+  float row = floor(sa / uCourse);
+  vec2 q = vec2(sa / uCourse, uv.y / block + .5 * mod(row, 2.));   // running bond: alternate courses shifted
+  vec2 f = fract(q), fw = vec2(fwidth(sa) / uCourse, fwidth(uv.y) / block);
+  float s = max(1. - smoothstep(0., fw.x, min(f.x, 1.-f.x)), 1. - smoothstep(0., fw.y, min(f.y, 1.-f.y)));
+  return s * (1. - clamp(max(fw.x, fw.y) * fade, 0., 1.)); }
+`;
+const FRAG_COMMON = `${VAULT_GLSL}
+varying vec3 vWp; varying vec2 vPuv; varying vec3 vAcol; varying vec3 vIcol; flat varying float vInst;
+uniform float uEmis; uniform float uDim;
+float h13(vec3 p){ p = fract(p*.1031); p += dot(p, p.zyx+31.32); return fract((p.x+p.y)*p.z); }
+float vnoise(vec3 p){ vec3 i=floor(p), f=fract(p); f=f*f*(3.-2.*f);
+  return mix(mix(mix(h13(i),h13(i+vec3(1,0,0)),f.x),mix(h13(i+vec3(0,1,0)),h13(i+vec3(1,1,0)),f.x),f.y),
+             mix(mix(h13(i+vec3(0,0,1)),h13(i+vec3(1,0,1)),f.x),mix(h13(i+vec3(0,1,1)),h13(i+vec3(1,1,1)),f.x),f.y),f.z); }
+float fbm(vec3 p){ return vnoise(p)*.5 + vnoise(p*2.03+7.1)*.3 + vnoise(p*4.11+3.3)*.2; }
+float btw(float x, float a, float b){ return step(a, x) * step(x, b); }
+float lt(float x, float a){ return step(x, a); }
+vec3 litc(vec3 cell){ vec3 c = mix(vec3(1.,.55,.25), vec3(1.,.85,.6), h13(cell+17.3));
+  return h13(cell+41.7) > .9 ? vec3(.6,.8,1.) : c; }
+vec3 pick5(vec3 a, vec3 b, vec3 c, vec3 d, vec3 e, float r){ int i = int(r*5.);
+  return i==0?a: i==1?b: i==2?c: i==3?d: e; }
+`;
+
+const MATCODE = {
+  wall: `float seam = max(lt(fract(P.z/1.1),.018), max(lt(fract(P.x/2.2),.009), lt(fract(P.y/2.2),.009)));
+    base = col * (fbm(P*.3)*.12 + .9) * (1. - .35*seam); m_rough = .5;`,
+  wall_far: `float upper = btw(fract(uv.x/3.),.3,.72) * btw(fract((uv.y-4.6)/3.2),.18,.8) * step(4.6, uv.y);
+    float shop = btw(fract(uv.x/4.6),.1,.9) * btw(uv.y,.3,3.5);
+    float win = max(upper, shop);
+    base = mix(col*(fbm(P*.3)*.3+.85), vec3(.018,.02,.025), win); m_rough = mix(.85,.1,win);
+    vec3 cell = vec3(floor(uv.x/3.), floor(uv.y/3.2), floor(col.r*997.+col.b*131.));
+    emis = litc(cell) * win * step(.45, h13(cell)) * 2.5;`,
+  glass: `base = vec3(.012,.014,.017); m_rough = .04;
+    vec3 cell = floor(P / vec3(1.6,1.6,3.2));
+    emis = litc(cell) * step(.5, h13(cell)) * 2.;`,
+  shopglass: `float n = fbm(P*.15); base = vec3(.01,.01,.012); m_rough = .05;
+    emis = mix(vec3(1.,.62,.35), vec3(1.,.85,.65), n) * (n*n*3. + .8);`,
+  metal: `base = col; m_metal = .6; m_rough = .42;`,
+  steel: `base = vec3(.11,.115,.12); m_metal = .85; m_rough = .32;`,
+  hoop: `base = vec3(.62,.64,.66); m_metal = 1.; m_rough = .22;`,
+  railing: `alpha = max(lt(fract(uv.x/.13),.22), lt(fract(uv.y/.48),.1)); base = vec3(.012); m_metal = .5; m_rough = .5;`,
+  awning: `base = col; m_rough = .9;`,
+  neon: `base = vec3(0.); emis = col * 5.;`,   // lower than the render's 9: keeps the colour instead of white cores
+  poitrail: `base = vec3(0.); emis = col * 5.;`,
+  screen: `float n = fbm(vec3(uv*.12, 0.)); float scan = btw(fract(uv.y/.25),0.,.55)*.25 + .75;
+    base = vec3(0.); emis = col * (n*n + .15) * scan * 5.;`,
+  curtain: `float op = max(lt(fract(uv.x/1.5),.06), step(.74, fract(uv.y/4.)));
+    base = mix(col*.3, col*1.2, op); m_rough = mix(.03,.35,op); m_metal = mix(0.,.7,op);
+    float bid = floor(col.r*997. + col.b*131.);
+    vec3 cell = vec3(floor(uv.x/9.), floor(uv.y/4.), bid);
+    vec3 one = vec3(floor(uv.x/1.5), floor(uv.y/4.), bid+7.);
+    float lit = max(step(.8, h13(cell)), step(.95, h13(one)));
+    emis = litc(cell) * lit * (1.-op) * .7;`,
+  paving: `float T = 1.5; vec3 tc = vec3(floor(uv/T), 0.); float tr = h13(tc);
+    float fu = fract(uv.x/T), fv = fract(uv.y/T), jw = .004;
+    float joint = max(max(lt(fu,jw), step(1.-jw,fu)), max(lt(fv,jw), step(1.-jw,fv)));
+    float inlay = max(lt(fract(uv.x/(T*8.)), 1./8.), lt(fract(uv.y/(T*8.)), 1./8.));
+    vec3 st = mix(vec3(.50,.495,.48), vec3(.56,.555,.54), tr);
+    st = mix(st, vec3(.44,.44,.43), fbm(P*2.5)*.25);
+    st = mix(st, vec3(.2,.205,.21), inlay);
+    float far = clamp((dist-60.)/240., 0., 1.);
+    joint *= 1.-far; st = mix(st, vec3(.5,.495,.48), far);
+    base = mix(st, vec3(.12), joint); m_rough = mix(mix(.5,.62,tr), .8, joint);
+    float gu = fract(uv.x/(T*8.))*T*8., gv = fract(uv.y/(T*8.))*T*8.;
+    float line = max(btw(gu,.72,.78), btw(gv,.72,.78));
+    float hw = .03 + far*.35;
+    float ledge = lt(abs(uv.x-.75), hw) * lt(uv.x, 11.);
+    emis = vec3(.25,.85,1.) * max(line*(1.-far*.9), ledge) * 4.;`,
+  asphalt: `base = mix(vec3(.035,.035,.038), vec3(.075,.074,.072), fbm(P*1.5)); m_rough = .85;`,
+  vault_glass: `vec3 gn = normalize(cross(dFdx(vWp), dFdy(vWp)));
+    float fr = pow(1. - abs(dot(gn, normalize(cameraPosition - vWp))), 5.);
+    base = vec3(.004,.005,.006); m_rough = .02; m_metal = 0.;   // inner pane: reflection only, no ribs
+    alpha = .015 + .28*(.04 + .96*fr);                         // the render's mix: 1.5 % + 28 % Fresnel
+    float wpath = min(1. / max(abs(dot(gn, normalize(cameraPosition - vWp))), .05), 8.);
+    emis = vec3(.0012, .006, .0065) * 2.7 * wpath / alpha * (1. - .97*uDim);   // no sunlit water at night        // blue glow scattered in the water layer`,
+  canopy: `base = vec3(.55,.7,.75); m_rough = .12; alpha = .4;`,
+  foliage: `base = mix(vec3(.035,.07,.018), vec3(.11,.16,.035), fbm(P*.7)); m_rough = .75;`,
+  bark: `base = vec3(.11,.095,.075); m_rough = .9;`,
+  cloth: `base = vIcol; m_rough = .85;`,
+  pants: `base = pick5(vec3(.015,.015,.02), vec3(.03,.045,.09), vec3(.22,.19,.14), vec3(.09), vec3(.02), h13(vec3(vInst,3.,7.))); m_rough = .8;`,
+  skin: `base = pick5(vec3(.58,.40,.30), vec3(.40,.25,.17), vec3(.20,.12,.08), vec3(.65,.48,.38), vec3(.50,.33,.22), h13(vec3(vInst,11.,5.))); m_rough = .5;`,
+  hair: `base = pick5(vec3(.02,.015,.01), vec3(.08,.05,.03), vec3(.25,.18,.1), vec3(.01), vec3(.3), h13(vec3(vInst,23.,2.))); m_rough = .55;`,
+  rib: `float seam = max(lt(fract(P.z/2.4),.03), lt(fract(P.x/3.),.02));
+    base = mix(vec3(.3,.31,.32), vec3(.05,.05,.055), seam); m_metal = .8; m_rough = .38;`,
+  gaterib: `float seam = max(lt(fract(uv.x/6.),.01), max(btw(uv.y,.85,.95), btw(uv.y,3.05,3.15)));
+    base = mix(vec3(.3,.31,.32), vec3(.06,.06,.065), seam); m_metal = .8; m_rough = .38;`,
+  litroad: `base = vec3(.06,.06,.065); m_rough = .6; emis = vec3(1.,.72,.45) * (fbm(P*.05)*.5 + .35);`,
+  grass: `base = mix(vec3(.03,.07,.02), vec3(.08,.14,.04), fbm(P*.08)); m_rough = .9;`,
+  water: `base = vec3(.01,.02,.03); m_rough = .03;`,
+  spoke: `float band = btw(fract(uv.y/60.), 0., .025);
+    base = vec3(.2,.21,.23); m_metal = .7; m_rough = .4; emis = vec3(1.,.8,.55) * band * 1.5;`,
+};
+// the Blender scene's Skytube hoops (two thin steel tori every 2 deg, plus the spine at the apex) come from station.pov;
+// the balanced vault in design/05-vault-and-sky.md has no ribs, so the walkthrough leaves them out
+// ...and the Blender spokes (station.pov's layout); the walkthrough builds the hub and spoke legs of design/09-hub.md itself
+const HIDDEN = new Set(['hoop', 'spoke']);
+const TRANSPARENT = new Set(['vault_glass', 'canopy']);
+const NO_SHADOW = new Set(['vault_glass', 'canopy', 'neon', 'poitrail', 'screen']);
+const FLOOR = new Set(['paving', 'asphalt', 'grass', 'litroad', 'water', 'wall', 'steel', 'rib', 'gaterib', 'metal']);
+const SOLID = new Set(['wall', 'wall_far', 'glass', 'shopglass', 'curtain', 'steel', 'railing', 'vault_glass', 'bark', 'rib', 'gaterib', 'metal', 'hoop', 'canopy']);
+const DETAIL = new Set(['railing', 'awning', 'screen', 'foliage', 'bark']);    // hidden far away
+
+const MATS = {};
+// Water shield: ~1 m of water between the vault panes. Everything seen through the vault is multiplied by its
+// transmission, exp(-k * path), with water's absorption (red goes first) and a longer path at slanting angles.
+// Vault layers outward from the inner pane (design/05-vault-and-sky.md, ~5-6 m deep, passive shielding only):
+// inner pane (airtight seal, double, laminated, electrochromic; the vault_glass mesh) -> 2 m glass masonry ->
+// 2.7 m water -> thin outer containment glass -> debris skin. No ribs: the vault's weight balances the air. The outer layers reuse the
+// inner mesh, pushed out along the Skytube ellipse's normal in the vertex shader.
+const SHIELD = { uDim: { value: 0 } };              // electrochromic darkening, 0 day .. 1 night
+const OFFSET_VERT = `uniform float uOff; attribute vec2 puv; varying vec3 vWp; varying vec2 vUv;
+  void main(){
+    vec3 wp = (modelMatrix * vec4(position, 1.)).xyz;
+    float rr = length(vec2(wp.y, 2500. - wp.z)), sn = wp.y / rr, cs = (2500. - wp.z) / rr, h = 2500. - rr;
+    vec2 nl = normalize(vec2((wp.x - 150.) / (160.*160.), (h - 35.) / (105.*105.)));   // Skytube ellipse (VC, VZ, VA, VB)
+    wp += vec3(nl.x, -sn * nl.y, cs * nl.y) * uOff;
+    vWp = wp; vUv = puv;
+    gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.); }`;
+function shieldLayer(off, frag) {
+  return new THREE.ShaderMaterial({
+    uniforms: { uOff: { value: off }, uDim: SHIELD.uDim, ...ARC_U },
+    transparent: true, depthWrite: false, side: THREE.DoubleSide,
+    vertexShader: OFFSET_VERT,
+    fragmentShader: `uniform float uDim; varying vec3 vWp; varying vec2 vUv;
+      float h13(vec3 p){ p = fract(p*.1031); p += dot(p, p.zyx+31.32); return fract((p.x+p.y)*p.z); }
+      ${VAULT_GLSL}
+      void main(){
+        vec3 gn = normalize(cross(dFdx(vWp), dFdy(vWp))), V = normalize(cameraPosition - vWp);
+        float fr = pow(1. - abs(dot(gn, V)), 5.);
+        ${frag} }`,
+  });
+}
+// glass masonry, 2 m thick from the inner pane outward: its inner face sits just behind the pane. Blocks bonded with
+// index-matched adhesive - hairline seams, nearly invisible, catching a little light at a slant
+const MASONRY = shieldLayer(0.05, `
+        float seam = masonrySeams(vUv, 3., 8.);                  // gone beyond ~100 m
+        gl_FragColor = vec4(vec3(.5,.62,.62), seam * (.015 + .05*fr) * (1. - uDim * .9)); `);
+// outer containment glass, ~4.8 m out (beyond 2 m of masonry and 2.7 m of water): thin, holds the water; only a
+// faint second reflection
+const OUTER_GLASS = shieldLayer(4.8, `
+        gl_FragColor = vec4(vec3(.22,.25,.3), .006 + .12*fr); `);
+// debris skin, ~5.5 m out: thin sacrificial panels 2.5 x 2.5 m, replaced all the time - new ones clear, old ones
+// pitted by micrometeoroids and a little milky in the sunlight
+const DEBRIS_SKIN = shieldLayer(5.5, `
+        vec2 q = vec2(arcU(vUv.x), vUv.y) / 2.5;                // 2.5 m square panels (not tied to the block courses)
+        vec2 f = fract(q), fw = fwidth(q);
+        float seam = max(1. - smoothstep(0., fw.x*1.5, min(f.x, 1.-f.x)), 1. - smoothstep(0., fw.y*1.5, min(f.y, 1.-f.y)));
+        seam *= 1. - clamp(max(fw.x, fw.y) * 6., 0., 1.);       // hairlines: fade out with distance
+        float age = h13(vec3(floor(q), 7.));
+        float haze = .012 * age * age;                          // milky, sunlit pitting on old panels
+        vec3 c = mix(vec3(.55,.6,.68), vec3(.015,.016,.018), step(haze, seam * .12));   // seams are dark gaps
+        gl_FragColor = vec4(c, max(seam * .12, haze) * (1. - uDim * .8)); `);
+const WATER_K = 'vec3(.35, .055, .012)';     // per metre, roughly at the R, G, B primaries
+const WATER_M = 2.7;                          // metres of water in the vault: a light-teal sky, ~70 % transmission
+const WATER = new THREE.ShaderMaterial({
+  uniforms: { uDim: SHIELD.uDim },
+  transparent: true, depthWrite: false, side: THREE.DoubleSide,
+  blending: THREE.CustomBlending, blendEquation: THREE.AddEquation,
+  blendSrc: THREE.ZeroFactor, blendDst: THREE.SrcColorFactor,      // dst * src: a pure filter
+  vertexShader: `varying vec3 vWp;
+    void main(){ vWp = (modelMatrix * vec4(position, 1.)).xyz; gl_Position = projectionMatrix * viewMatrix * vec4(vWp, 1.); }`,
+  fragmentShader: `uniform float uDim; varying vec3 vWp;
+    void main(){
+      vec3 gn = normalize(cross(dFdx(vWp), dFdy(vWp)));
+      float c = abs(dot(gn, normalize(cameraPosition - vWp)));
+      float path = min(1. / max(c, .05), 8.);                       // metres of water along the view ray
+      gl_FragColor = vec4(exp(-${WATER_K} * path * ${WATER_M.toFixed(1)}) * .96 * mix(1., .03, uDim), 1.); }`,   // electrochromic film: night   // .96: four glass surfaces
+});
+const WATER_T0 = new THREE.Color(Math.exp(-0.35 * WATER_M), Math.exp(-0.055 * WATER_M), Math.exp(-0.012 * WATER_M)).multiplyScalar(0.96);   // straight through
+function material(name) {
+  if (MATS[name]) return MATS[name];
+  const code = MATCODE[name] ?? 'base = vec3(.5);';
+  const m = new THREE.MeshStandardMaterial({ side: THREE.DoubleSide });
+  if (TRANSPARENT.has(name)) { m.transparent = true; m.depthWrite = false; }
+  const cut = name === 'railing';
+  m.customProgramCacheKey = () => 'ring_' + name;
+  m.onBeforeCompile = (sh) => {
+    sh.uniforms.uEmis = U.uEmis;
+    sh.uniforms.uDim = SHIELD.uDim;
+    Object.assign(sh.uniforms, ARC_U);
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', `#include <common>
+attribute vec2 puv; attribute vec4 acol; attribute vec3 icol;
+varying vec3 vWp; varying vec2 vPuv; varying vec3 vAcol; varying vec3 vIcol; flat varying float vInst;`)
+      .replace('#include <project_vertex>', `#include <project_vertex>
+{ vec4 wp = vec4(transformed, 1.0);
+#ifdef USE_INSTANCING
+  wp = instanceMatrix * wp; vInst = float(gl_InstanceID);
+#else
+  vInst = 0.0;
+#endif
+  vWp = (modelMatrix * wp).xyz; vPuv = puv; vAcol = pow(acol.rgb, vec3(2.2)); vIcol = icol; }`);
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', '#include <common>\n' + FRAG_COMMON)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+  vec3 P = vWp; vec2 uv = vPuv; vec3 col = vAcol; float dist = length(vWp - cameraPosition);
+  vec3 base = col; float m_rough = .5; float m_metal = 0.; vec3 emis = vec3(0.); float alpha = 1.;
+  ${code}
+  diffuseColor.rgb = base; diffuseColor.a = alpha; totalEmissiveRadiance = emis * uEmis;
+  ${cut ? 'if (alpha < .5) discard;' : ''}`)
+      .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = m_rough;')
+      .replace('#include <metalnessmap_fragment>', 'float metalnessFactor = m_metal;');
+  };
+  if (cut) {   // shadows through the railing bars
+    m.alphaTest = 0.5;
+  }
+  return (MATS[name] = m);
+}
+
+// ------------------------------------------------------------------ data loading
+async function fetchBin(file) {
+  const r = await fetch(DATA + file);
+  if (!r.ok) throw new Error(file + ': ' + r.status);
+  let buf = await r.arrayBuffer();
+  const b = new Uint8Array(buf, 0, 2);
+  if (b[0] === 0x1f && b[1] === 0x8b) {         // still gzipped (served without Content-Encoding)
+    buf = await new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+  }
+  return buf;
+}
+
+const sectors = [];        // { th, meshes: [], floor: [], solid: [] }
+let manifest;
+
+function buildSector(sec, buf) {
+  const S = { th: sec.th, meshes: [], floor: [], solid: [] };
+  for (const blk of sec.blocks) {
+    if (HIDDEN.has(blk.mat)) continue;
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(new Int16Array(buf, blk.pos[0], blk.nv * 3), 3));
+    g.setIndex(new THREE.BufferAttribute(blk.i32 ? new Uint32Array(buf, blk.idx[0], blk.ni) : new Uint16Array(buf, blk.idx[0], blk.ni), 1));
+    if (blk.uv) g.setAttribute('puv', new THREE.BufferAttribute(new Float32Array(buf, blk.uv[0], blk.nv * 2), 2));
+    if (blk.col) g.setAttribute('acol', new THREE.BufferAttribute(new Uint8Array(buf, blk.col[0], blk.nv * 4), 4, true));
+    g.computeVertexNormals();
+    g.computeBoundingSphere();
+    const m = new THREE.Mesh(g, material(blk.mat));
+    m.position.set(...blk.c);
+    m.scale.setScalar(blk.s);
+    m.updateMatrix();
+    m.matrixAutoUpdate = false;
+    m.updateMatrixWorld();
+    m.castShadow = !NO_SHADOW.has(blk.mat);
+    m.receiveShadow = !TRANSPARENT.has(blk.mat);
+    m.userData.mat = blk.mat;
+    scene.add(m);
+    S.meshes.push(m);
+    if (blk.mat === 'vault_glass') {       // the 1 m water layer inside the vault (design/03-shielding.md)
+      const w = new THREE.Mesh(g, WATER);
+      w.matrix.copy(m.matrix);
+      w.matrixAutoUpdate = false;
+      w.updateMatrixWorld();
+      w.renderOrder = -1;                  // tint first, then the panes' reflections on top
+      scene.add(w);
+      S.meshes.push(w);
+      for (const [mat, order] of [[DEBRIS_SKIN, -4], [OUTER_GLASS, -3], [MASONRY, -0.5]]) {   // outermost first; the water (-1) lies between
+        const o = new THREE.Mesh(g, mat);
+        o.matrix.copy(m.matrix);
+        o.matrixAutoUpdate = false;
+        o.updateMatrixWorld();
+        o.frustumCulled = false;           // pushed out of the block's bounds by the vertex shader
+        o.renderOrder = order;
+        scene.add(o);
+        S.meshes.push(o);
+      }
+    }
+    if (FLOOR.has(blk.mat)) S.floor.push(m);
+    if (SOLID.has(blk.mat)) S.solid.push(m);
+  }
+  return S;
+}
+
+function buildProps(buf) {
+  for (const [name, p] of Object.entries(manifest.props)) {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(buf, p.pos[0], p.nv * 3), 3));
+    g.setIndex(new THREE.BufferAttribute(new Uint32Array(buf, p.idx[0], p.ni), 1));
+    g.computeVertexNormals();
+    const mats = p.groups.map((gr, i) => { g.addGroup(gr.start, gr.count, i); return material(gr.mat); });
+    g.setAttribute('icol', new THREE.InstancedBufferAttribute(new Float32Array(buf, p.col[0], p.n * 3), 3));
+    const im = new THREE.InstancedMesh(g, mats, p.n);
+    im.instanceMatrix.array.set(new Float32Array(buf, p.mat16[0], p.n * 16));
+    im.instanceMatrix.needsUpdate = true;
+    im.frustumCulled = false;
+    im.castShadow = im.receiveShadow = true;
+    scene.add(im);
+  }
+}
+
+// ------------------------------------------------------------------ stars (the station is under a black sky)
+function makeStars() {
+  const N = 14000, rnd = mulberry(7);
+  const pos = new Float32Array(N * 3), mag = new Float32Array(N), tint = new Float32Array(N * 3);
+  const band = new THREE.Vector3(0.3, 0.8, 0.52).normalize();       // galactic plane normal
+  for (let i = 0; i < N; i++) {
+    let v;
+    do {
+      v = new THREE.Vector3(rnd() * 2 - 1, rnd() * 2 - 1, rnd() * 2 - 1);
+    } while (v.lengthSq() > 1 || v.lengthSq() < 1e-4);
+    v.normalize();
+    if (i < N * 0.45) {                                             // concentrate part of them near the band
+      const d = v.dot(band);
+      v.addScaledVector(band, -d * 0.85).normalize();
+    }
+    pos.set([v.x, v.y, v.z], i * 3);
+    mag[i] = Math.pow(rnd(), 5.5);
+    const t = rnd();
+    const c = t < 0.15 ? [1.0, 0.75, 0.55] : t < 0.3 ? [0.7, 0.8, 1.0] : [1, 0.96, 0.92];
+    tint.set(c, i * 3);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setAttribute('mag', new THREE.BufferAttribute(mag, 1));
+  g.setAttribute('tint', new THREE.BufferAttribute(tint, 3));
+  const m = new THREE.ShaderMaterial({
+    depthWrite: false, transparent: true, blending: THREE.AdditiveBlending,
+    uniforms: { uPx: { value: renderer.getPixelRatio() } },
+    vertexShader: `attribute float mag; attribute vec3 tint; varying vec3 c; uniform float uPx;
+      void main(){ c = tint * (0.25 + mag*4.); vec4 mv = modelViewMatrix * vec4(position*100., 1.);
+        gl_Position = projectionMatrix * mv; gl_PointSize = (1.2 + mag*2.5) * uPx; }`,
+    fragmentShader: `varying vec3 c;
+      void main(){
+        float d = length(gl_PointCoord - .5); gl_FragColor = vec4(c * smoothstep(.5, .0, d), 1.); }`,
+  });
+  const p = new THREE.Points(g, m);
+  p.frustumCulled = false;
+  starScene.add(p);
+  return p;
+}
+function mulberry(a) { return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+const stars = makeStars();
+const earthU = { uT: { value: 0 } };
+{
+  // Earth at 600 km: angular radius asin(6371 / 6971) = 66 deg. Child of the star field, so it turns with the spin.
+  // Dawn-dusk orbit: the station rides over the terminator, so Earth shows a lit half and a night half with city lights.
+  const ang = Math.asin(6371 / 6971), D = 100;
+  // NASA Blue Marble / Black Marble maps (copied from the three.js r170 examples into data/earth/)
+  const TEX = DATA + 'earth/';
+  const tl = new THREE.TextureLoader();
+  const tex = (f, srgb) => { const t = tl.load(TEX + f); if (srgb) t.colorSpace = THREE.SRGBColorSpace;
+    t.anisotropy = renderer.capabilities.getMaxAnisotropy(); return t; };
+  Object.assign(earthU, {
+    tDay: { value: tex('earth_day_4096.jpg', true) },
+    tNight: { value: tex('earth_night_4096.jpg', true) },
+    tBRC: { value: tex('earth_bump_roughness_clouds_4096.jpg', false) },   // r bump, g roughness (oceans smooth), b clouds
+  });
+  const g = new THREE.SphereGeometry(D * Math.sin(ang), 192, 96);
+  const m = new THREE.ShaderMaterial({
+    uniforms: earthU,
+    vertexShader: `varying vec2 vUv; varying vec3 vNW; varying vec3 vV;
+      void main(){ vUv = uv; vNW = normalize(mat3(modelMatrix) * normal);
+        vec4 wp = modelMatrix * vec4(position, 1.); vV = normalize(cameraPosition - wp.xyz);
+        gl_Position = projectionMatrix * viewMatrix * wp; }`,
+    fragmentShader: `uniform sampler2D tDay, tNight, tBRC; uniform float uT;
+      varying vec2 vUv; varying vec3 vNW; varying vec3 vV;
+      void main(){
+        vec3 n = normalize(vNW), sunD = vec3(-1., 0., 0.);                // the sun sits on -X, on the spin axis
+        float mu = dot(n, sunD);
+        float lit = smoothstep(-.08, .3, mu);
+        vec3 day = texture2D(tDay, vUv).rgb;
+        vec3 night = texture2D(tNight, vUv).rgb;
+        vec3 brc = texture2D(tBRC, vUv + vec2(uT * 2e-6, 0.)).rgb;      // clouds drift slowly over the ground
+        float ocean = 1. - smoothstep(.3, .6, brc.g);
+        float cl = smoothstep(.15, .9, brc.b);
+        vec3 surf = day * max(mu, 0.) * 2.2;
+        // sun glint on the oceans
+        vec3 hv = normalize(sunD + vV);
+        surf += vec3(1., .9, .75) * ocean * pow(max(dot(n, hv), 0.), 60.) * 1.5 * step(0., mu);
+        surf = mix(surf, vec3(.95) * max(mu, 0.) * 2.2, cl);
+        // grazing light at the terminator goes red, like sunset seen from above
+        surf *= mix(vec3(1.), vec3(1., .55, .3), smoothstep(.35, .0, mu) * lit);
+        vec3 col = surf + night * vec3(1., .8, .55) * (1. - lit) * (1. - cl * .8) * .9;
+        float rim = pow(1. - max(dot(n, vV), 0.), 4.);
+        col += vec3(.3, .55, 1.) * rim * smoothstep(-.25, .4, mu) * 1.2;    // atmosphere limb
+        gl_FragColor = vec4(col, 1.); }`,
+  });
+  // globe orientation: dawn-dusk polar orbit, so Earth's axis lies across the sun line (in the station's Y-Z plane)
+  // and the ground slides beneath the station about the sun line, one orbit per 96 min
+  const earthPos = new THREE.Group();
+  earthPos.position.set(0, 0, -D);              // = EARTH_LOCAL below: under the hull at the start
+  const orbit = new THREE.Group();
+  const earth = new THREE.Mesh(g, m);
+  earth.rotation.y = 1.2;                       // which longitudes sit on the dawn-dusk line at the start
+  orbit.add(earth);
+  earthPos.add(orbit);
+  earthPos.renderOrder = earth.renderOrder = -1;
+  earthU.orbit = orbit;
+  earthU.globe = earth;
+  const earthDummy = earthPos;
+  stars.add(earthDummy);
+  // the sun's disc (0.27 deg radius) low over the Sunward Edge, bright enough to bloom
+  const sunDisc = new THREE.Mesh(new THREE.SphereGeometry(100 * Math.sin(THREE.MathUtils.degToRad(0.27)), 24, 12),
+    new THREE.MeshBasicMaterial({ color: new THREE.Color(1.0, 0.97, 0.92).multiplyScalar(60) }));
+  sunDisc.position.set(-100, 0, 0);
+  starScene.add(sunDisc);
+}
+// the station spins about its axis (X) for 1 g at the hull: w = sqrt(g / R) = 0.063 rad/s, one turn in ~100 s
+const SPIN = Math.sqrt(9.81 / 2500);
+const X_AXIS = new THREE.Vector3(1, 0, 0);
+let spinOn = true;
+let dimTarget = 0;
+const LIGHT_I = { sun: 4.0, mirror: 1.6 };
+window.ring = { THREE, scene, renderer, camera, bloom, U };      // for tinkering in the console
+
+// ------------------------------------------------------------------ lights
+const sun = new THREE.DirectionalLight(0xffffff, 2.6);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -90, right: 90, top: 90, bottom: -90, near: 1, far: 1600 });
+sun.shadow.bias = -0.0004;
+sun.shadow.normalBias = 0.04;
+scene.add(sun, sun.target);
+// design/02-orbit.md: the spin axis points at the sun, so the sun hangs still, level with the street, over the
+// Sunward Edge (-X, the promenade side) and shines in sideways through the vault glass. Only Earth and the stars move.
+const SUN_DIR = new THREE.Vector3(-1, 0, 0);
+// design/04-power.md: a mirror at the hub sends light straight down from the axis, so streets and roofs get light too
+const mirror = new THREE.DirectionalLight(0xffffff, 0.7);
+mirror.castShadow = true;
+mirror.shadow.mapSize.set(2048, 2048);
+Object.assign(mirror.shadow.camera, { left: -90, right: 90, top: 90, bottom: -90, near: 1, far: 1600 });
+mirror.shadow.bias = -0.0004;
+mirror.shadow.normalBias = 0.04;
+scene.add(mirror, mirror.target);
+// design/02-orbit.md: Earth fills a third of the sky and swings past every 100 s; its glow pulses over the city
+const earthLight = new THREE.DirectionalLight(new THREE.Color(0.55, 0.7, 1.0), 0);
+scene.add(earthLight, earthLight.target);
+const EARTH_LOCAL = new THREE.Vector3(0, 0, -1);    // starts below the hull, so the opening view matches the painting
+const earthNow = new THREE.Vector3();
+
+// ------------------------------------------------------------------ player on the ring
+const R = 2500;
+const AXIS_Z = R;                      // ring axis: parallel to X through (0, 0, R)
+const player = {
+  foot: new THREE.Vector3(), fwd: new THREE.Vector3(0, 1, 0), pitch: 0, vUp: 0, fly: false, flySpeed: 40, grounded: false,
+};
+const EYE = 1.6;
+const lastShadowAt = new THREE.Vector3(1e9, 0, 0);
+function upAt(p, out = new THREE.Vector3()) { return out.set(0, -p.y, AXIS_Z - p.z).normalize(); }   // towards the axis
+
+function resetToPainting() {
+  const v = manifest.view;
+  const cp = new THREE.Vector3(...v.cam_pos), cd = new THREE.Vector3(...v.cam_dir);
+  const up = upAt(cp);
+  player.foot.copy(cp).addScaledVector(up, -cp.z + 0);     // ground under the camera is z = 0
+  player.foot.z = 0;
+  player.fwd.copy(cd).addScaledVector(up, -cd.dot(up)).normalize();
+  player.pitch = Math.asin(THREE.MathUtils.clamp(cd.dot(up), -1, 1));
+  player.vUp = 0;
+}
+
+const keys = {};
+addEventListener('keydown', (e) => {
+  keys[e.code] = true;
+  if (e.code === 'KeyF') { player.fly = !player.fly; player.vUp = 0; }
+  if (e.code === 'KeyP') resetToPainting();
+  if (e.code === 'KeyB') bloom.enabled = !bloom.enabled;
+  if (e.code === 'KeyN') dimTarget = 1 - dimTarget;
+  if (e.code === 'KeyO') spinOn = !spinOn;
+  if (e.code === 'BracketLeft') renderer.toneMappingExposure /= 1.15;
+  if (e.code === 'BracketRight') renderer.toneMappingExposure *= 1.15;
+  if (e.code === 'Space' && !player.fly && player.grounded) player.vUp = 4.2;
+  if (['Space', 'ArrowUp', 'ArrowDown'].includes(e.code)) e.preventDefault();
+});
+addEventListener('keyup', (e) => { keys[e.code] = false; });
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+addEventListener('wheel', (e) => { if (player.fly) player.flySpeed = THREE.MathUtils.clamp(player.flySpeed * (e.deltaY > 0 ? 0.8 : 1.25), 2, 2000); }, { passive: true });
+
+let dragging = false;
+const look = (dx, dy) => {
+  const up = upAt(player.foot);
+  player.fwd.applyAxisAngle(up, -dx * 0.0022).normalize();
+  player.pitch = THREE.MathUtils.clamp(player.pitch - dy * 0.0022, -1.55, 1.55);
+};
+$('help').addEventListener('click', () => {
+  $('help').style.display = 'none';
+  renderer.domElement.requestPointerLock?.();
+});
+renderer.domElement.addEventListener('mousedown', () => { dragging = true; if (!document.pointerLockElement) renderer.domElement.requestPointerLock?.(); });
+addEventListener('mouseup', () => { dragging = false; });
+addEventListener('mousemove', (e) => { if (document.pointerLockElement || dragging) look(e.movementX, e.movementY); });
+document.addEventListener('pointerlockchange', () => { if (!document.pointerLockElement && !dragging) $('help').style.display = 'flex'; });
+
+// ------------------------------------------------------------------ collision against the nearby sectors
+const ray = new THREE.Raycaster();
+ray.firstHitOnly = true;
+function sectorIndex(p) {
+  const th = Math.atan2(p.y, R - p.z);
+  return ((Math.floor((th + Math.PI) / (2 * Math.PI) * manifest.nsec) % manifest.nsec) + manifest.nsec) % manifest.nsec;
+}
+function nearby(kind) {
+  const k = sectorIndex(player.foot), n = manifest.nsec, out = [];
+  for (const d of [-1, 0, 1]) {
+    const s = sectors[(k + d + n) % n];
+    if (!s) continue;
+    if (!s.bvh) { for (const m of new Set([...s.floor, ...s.solid])) m.geometry.computeBoundsTree(); s.bvh = true; }
+    out.push(...s[kind]);
+  }
+  return out;
+}
+const _n = new THREE.Vector3(), _o = new THREE.Vector3();
+function castFirst(origin, dir, far, list) {
+  ray.set(origin, dir);
+  ray.far = far;
+  const hit = ray.intersectObjects(list, false)[0];
+  if (hit && hit.face) hit.wn = _n.copy(hit.face.normal).transformDirection(hit.object.matrixWorld);
+  return hit;
+}
+
+function step(dt) {
+  const up = upAt(player.foot);
+  player.fwd.addScaledVector(up, -player.fwd.dot(up)).normalize();     // keep heading tangent as "up" turns
+  const right = new THREE.Vector3().crossVectors(player.fwd, up).normalize();
+  const view = player.fwd.clone().multiplyScalar(Math.cos(player.pitch)).addScaledVector(up, Math.sin(player.pitch));
+  const ix = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0), iz = (keys.KeyW || keys.ArrowUp ? 1 : 0) - (keys.KeyS || keys.ArrowDown ? 1 : 0);
+  const run = keys.ShiftLeft || keys.ShiftRight;
+
+  if (player.fly) {
+    const sp = player.flySpeed * (run ? 4 : 1) * dt;
+    const iy = (keys.KeyE ? 1 : 0) - (keys.KeyQ ? 1 : 0);
+    player.foot.addScaledVector(view, iz * sp).addScaledVector(right, ix * sp).addScaledVector(up, iy * sp);
+  } else {
+    const sp = (run ? 9 : 3.2) * dt;
+    const mv = new THREE.Vector3().addScaledVector(player.fwd, iz).addScaledVector(right, ix);
+    if (mv.lengthSq() > 0) {
+      mv.normalize().multiplyScalar(sp);
+      const solid = nearby('solid');
+      for (let it = 0; it < 2 && mv.lengthSq() > 1e-8; it++) {           // slide along walls
+        const len = mv.length(), dir = mv.clone().divideScalar(len);
+        let blocked = null;
+        for (const h of [0.45, 1.3]) {
+          const hit = castFirst(_o.copy(player.foot).addScaledVector(up, h), dir, len + 0.35, solid);
+          if (hit && (!blocked || hit.distance < blocked.distance)) blocked = { distance: hit.distance, wn: hit.wn.clone() };
+        }
+        if (!blocked) break;
+        const n = blocked.wn.addScaledVector(up, -blocked.wn.dot(up)).normalize();
+        if (n.dot(dir) > 0) n.negate();
+        mv.addScaledVector(n, -mv.dot(n));                                // remove the part into the wall
+        if (it === 1) mv.set(0, 0, 0);
+      }
+      player.foot.add(mv);
+    }
+    // gravity towards the hull (spin gravity), floor follows the paving / steps (up to 0.6 m)
+    player.vUp -= 9.81 * dt;
+    player.foot.addScaledVector(up, player.vUp * dt);
+    const fh = castFirst(_o.copy(player.foot).addScaledVector(up, 0.6 + Math.max(0, player.vUp * dt)), up.clone().negate(), 60, nearby('floor'));
+    player.grounded = false;
+    if (fh) {
+      const above = fh.point.clone().sub(player.foot).dot(up);       // > 0: floor is above the foot
+      if (above >= -0.02 && player.vUp <= 0) { player.foot.copy(fh.point); player.vUp = 0; player.grounded = true; }
+    }
+    const rr = Math.hypot(player.foot.y, AXIS_Z - player.foot.z);      // never below the hull floor
+    if (rr > R) { player.foot.y *= R / rr; player.foot.z = AXIS_Z - (AXIS_Z - player.foot.z) * R / rr; player.vUp = Math.max(0, player.vUp); player.grounded = true; }
+  }
+
+  const up2 = upAt(player.foot);
+  const eye = player.foot.clone().addScaledVector(up2, EYE);
+  camera.position.copy(eye);
+  camera.up.copy(up2);
+  camera.lookAt(eye.clone().add(view));
+  starCam.quaternion.copy(camera.quaternion);
+  starCam.updateMatrixWorld();
+  shimmer.uniforms.uInvProj.value.copy(starCam.projectionMatrixInverse);
+  shimmer.uniforms.uCamRot.value.extractRotation(starCam.matrixWorld);
+  if (eye.distanceToSquared(lastShadowAt) > 9) { renderer.shadowMap.needsUpdate = true; lastShadowAt.copy(eye); }
+  sun.position.copy(eye).addScaledVector(SUN_DIR, 800);
+  // the city's daylight comes from the secondary mirror ring at the hub's sunward end (on the axis, x = -235)
+  mirror.position.set(HUB.SECONDARY_X, 0, AXIS_Z).sub(eye).normalize().multiplyScalar(800).add(eye);
+  mirror.target.position.copy(eye);
+  mirror.target.updateMatrixWorld();
+  // earthshine: the half-lit disc is ~130 deg across, so some of it is up even when its centre is below the horizon
+  earthNow.copy(EARTH_LOCAL).applyAxisAngle(X_AXIS, stars.rotation.x);
+  const day = 1 - 0.97 * SHIELD.uDim.value;        // everything from outside comes in through the electrochromic film
+  earthLight.intensity = 0.5 * THREE.MathUtils.smoothstep(earthNow.dot(up2), -0.7, 0.6) * day;   // half-lit Earth, albedo 0.3, a third of the sky
+  sun.intensity = LIGHT_I.sun * day;
+  mirror.intensity = LIGHT_I.mirror * day;
+  scene.environmentIntensity = 1 - 0.75 * SHIELD.uDim.value;
+  earthLight.position.copy(eye).addScaledVector(earthNow, 100);
+  earthLight.target.position.copy(eye);
+  earthLight.target.updateMatrixWorld();
+  sun.target.position.copy(eye);
+  sun.target.updateMatrixWorld();
+}
+
+// far detail off (railings, awnings, trees, screens beyond ~1.2 km)
+function lod() {
+  const e = camera.position;
+  for (const S of sectors) if (S) for (const m of S.meshes) {
+    if (!DETAIL.has(m.userData.mat)) continue;
+    m.visible = m.geometry.boundingSphere.center.clone().multiplyScalar(m.scale.x).add(m.position).distanceTo(e) < 1200 + m.geometry.boundingSphere.radius * m.scale.x;
+  }
+}
+
+
+// ------------------------------------------------------------------ the hub (design/09-hub.md), built here, not in Blender
+// Along the spin axis (X, through (0, 0, R)), sun end (-X) to shade end (+X), about 2 km in all:
+//   primary mirror (despun, ~1.3 km thin-film dish, ~1 km sunward of the hub) -> secondary mirror (a cone ring ~400 m
+//   across at the sunward flange, turning with the station: it throws the beam onto the whole vault, the city's daylight)
+//   -> rotating hub (200 m x 400 m body, two spoke flanges 650 m apart) -> despun core (150 m x 200 m: docks,
+//   observatory) -> radiator fins at the shaded end.
+// Twelve spoke pairs, bicycle-wheel style: one leg from each flange to its city edge, leaning ~4 deg inward, the two
+// legs of a pair landing ~75 m spinward / antispinward of the sector middle, one pair in the middle of every sector.
+const HUB = { despun: null, glare: null, beacons: null, SECONDARY_X: -235 };
+const VC = 150, VZ = 35, VA = 160, VB = 105;     // Skytube ellipse (build_station.py): centre x, centre height, half width, half height
+function canvasTex(w, h, draw, rx, ry) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  draw(c.getContext('2d'), w, h);
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(rx, ry); t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 8;
+  return t;
+}
+function windows(rx, ry, lit) {               // panelled hull with scattered lit windows (colour map + emissive map)
+  const rnd = mulberry(17);
+  const draw = (emit) => (g, w, h) => {
+    g.fillStyle = emit ? '#000' : '#7d848c'; g.fillRect(0, 0, w, h);
+    for (let y = 0; y < h; y += 16) for (let x = 0; x < w; x += 12) {
+      const on = rnd() < lit;
+      if (!emit) { g.fillStyle = on ? '#3a3226' : '#20262c'; g.fillRect(x + 2, y + 4, 8, 8); g.fillStyle = '#6b7279'; g.fillRect(x, y, 12, 1); }
+      else if (on) { g.fillStyle = rnd() < .15 ? '#bcd8ff' : '#ffcf8a'; g.fillRect(x + 2, y + 4, 8, 8); }
+    }
+  };
+  return { map: canvasTex(512, 256, draw(false), rx, ry), emissiveMap: canvasTex(512, 256, draw(true), rx, ry) };
+}
+function between(a, b, r, mat, seg = 24) {     // a cylinder from point a to point b
+  const d = new THREE.Vector3().subVectors(b, a), L = d.length();
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(r, r, L, seg, 1, true), mat);
+  m.position.copy(a).addScaledVector(d, .5);
+  m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), d.normalize());
+  return m;
+}
+function buildHub() {
+  const hub = new THREE.Group();
+  hub.position.set(0, 0, R);                   // local frame: x along the axis, (y, z) across it
+  scene.add(hub);
+  const despun = HUB.despun = new THREE.Group();
+  hub.add(despun);
+  const along = (geo) => geo.rotateZ(Math.PI / 2);              // cylinder axis Y -> X (+Y goes to -X)
+  const steel = new THREE.MeshStandardMaterial({ color: 0x6d747c, metalness: .7, roughness: .45 });
+  const W = windows(10, 2, .35);
+  const hull = new THREE.MeshStandardMaterial({ color: 0xffffff, map: W.map, emissiveMap: W.emissiveMap, emissive: 0xffffff,
+    emissiveIntensity: 1.5, metalness: .5, roughness: .55 });
+  const add = (parent, geo, mat, x) => { const m = new THREE.Mesh(geo, mat); m.position.x = x; parent.add(m); return m; };
+
+  // rotating hub: body, shafts to the two flanges, the flanges the legs hang from
+  add(hub, along(new THREE.CylinderGeometry(100, 100, 400, 96, 1)), hull, 150);
+  add(hub, along(new THREE.CylinderGeometry(35, 35, 125, 48, 1)), steel, -112.5);
+  add(hub, along(new THREE.CylinderGeometry(35, 35, 125, 48, 1)), steel, 412.5);
+  const FLANGE = [-175, 475];
+  for (const x of FLANGE) add(hub, along(new THREE.CylinderGeometry(90, 90, 24, 72, 1)), steel, x);
+
+  // secondary mirror: a 45 deg cone ring (r 90 .. 200 m) catching the hollow beam and throwing it radially onto the
+  // vault. Seen from the city it is a blinding ring - the city's sun.
+  const glare = HUB.glare = new THREE.MeshBasicMaterial({ color: new THREE.Color(1, .98, .95).multiplyScalar(20), side: THREE.DoubleSide, fog: false });
+  add(hub, along(new THREE.CylinderGeometry(200, 90, 110, 96, 1, true)), glare, HUB.SECONDARY_X);   // wide end sunward
+
+  // primary mirror (despun, tracks the sun): a shallow thin-film dish 1.3 km across, concave towards the hub,
+  // on a mast down the hollow centre of the beam
+  const dish = add(despun, along(new THREE.SphereGeometry(1300, 128, 24, 0, Math.PI * 2, 0, .52)),
+    new THREE.MeshStandardMaterial({ color: 0xc9d2da, metalness: 1, roughness: .12, side: THREE.DoubleSide }), 150);
+  dish.position.x = -1150 + 1300;              // sphere centre, so the dish's vertex sits at x = -1150
+  add(despun, along(new THREE.CylinderGeometry(6, 6, 860, 12, 1)), steel, (-1150 - 290) / 2);
+
+  // despun core beyond the shade flange: docks, observatory gallery, labs
+  const Wc = windows(6, 1, .5);
+  add(despun, along(new THREE.CylinderGeometry(75, 75, 200, 72, 1)),
+    new THREE.MeshStandardMaterial({ color: 0xffffff, map: Wc.map, emissiveMap: Wc.emissiveMap, emissive: 0xffffff,
+      emissiveIntensity: 1.5, metalness: .5, roughness: .55 }), 590);
+  const gallery = new THREE.Mesh(new THREE.TorusGeometry(80, 5, 12, 96).rotateY(Math.PI / 2),
+    new THREE.MeshBasicMaterial({ color: new THREE.Color(.7, .85, 1).multiplyScalar(3) }));
+  gallery.position.x = 520; despun.add(gallery);
+  // docking berths round the end face, with blinking beacons
+  const beacons = HUB.beacons = new THREE.MeshBasicMaterial({ color: new THREE.Color(1, .2, .15).multiplyScalar(8) });
+  for (let i = 0; i < 16; i++) {
+    const a = i / 16 * Math.PI * 2;
+    const port = add(despun, along(new THREE.CylinderGeometry(6, 6, 18, 16, 1)), steel, 699);
+    port.position.y = 55 * Math.cos(a); port.position.z = 55 * Math.sin(a);
+    const b = new THREE.Mesh(new THREE.SphereGeometry(2, 8, 6), beacons);
+    b.position.set(709, 55 * Math.cos(a), 55 * Math.sin(a)); despun.add(b);
+  }
+  // shaded end: boom with radiator fins (~0.36 km^2)
+  add(despun, along(new THREE.CylinderGeometry(10, 10, 320, 16, 1)), steel, 860);
+  const finMat = new THREE.MeshStandardMaterial({ color: 0x23272c, metalness: .3, roughness: .7, side: THREE.DoubleSide });
+  for (let i = 0; i < 8; i++) {
+    const f = new THREE.Mesh(new THREE.PlaneGeometry(280, 160), finMat);
+    const a = i / 8 * Math.PI * 2;
+    f.position.set(870, 90 * Math.cos(a), 90 * Math.sin(a));
+    f.rotation.x = a + Math.PI / 2;
+    despun.add(f);
+  }
+
+  // spoke legs (design/09-hub.md): 12 pairs, one in the middle of every sector (30 deg sectors -> 15, 45, 75 ... deg).
+  // Each leg is a slender ~5 m pressurised core tube (utilities, maintenance and escape passage) with external rails,
+  // ~8-10 m overall - thin threads rising to the hub. No pods. Hub flange (70 m from the axis) -> the vault near its
+  // edge (60 m up the steep wall, just outside the shield layers), merging with the edge buttresses.
+  const ringPt = (x, rho, th) => new THREE.Vector3(x, rho * Math.sin(th), -rho * Math.cos(th));   // hub-local
+  const xEdge = (h) => [VC - VA * Math.sqrt(1 - ((h - VZ) / VB) ** 2), VC + VA * Math.sqrt(1 - ((h - VZ) / VB) ** 2)];
+  const [xs, xn] = xEdge(60), off = 75 / (R - 60);
+  const core = new THREE.MeshStandardMaterial({ color: 0x8b929a, metalness: .6, roughness: .45 });
+  const railMat = new THREE.MeshStandardMaterial({ color: 0x4a5057, metalness: .8, roughness: .35 });
+  HUB.legs = [];
+  for (let k = 0; k < 12; k++) {
+    const th = THREE.MathUtils.degToRad(15 + 30 * k);
+    // spin is towards +theta (spinward). Sunward leg lands antispinward, Night Side leg spinward: crossed spokes.
+    for (const [xf, xb, dth, night] of [[FLANGE[0], xs - 6, -off, false], [FLANGE[1], xn + 6, off, true]]) {
+      const top = ringPt(xf, 70, th), bot = ringPt(xb, R - 60, th + dth);
+      const dir = bot.clone().sub(top), L = dir.length();
+      dir.normalize();
+      const mid = top.clone().lerp(bot, .5);
+      const spinward = new THREE.Vector3(0, Math.cos(th), Math.sin(th));      // d/dtheta at this sector
+      spinward.addScaledVector(dir, -spinward.dot(dir)).normalize();
+      const side = new THREE.Vector3().crossVectors(dir, spinward);
+      const tube = between(top, bot, 2.5, core, 12);
+      tube.castShadow = true;                                    // only a faint, soft dimming near its foot
+      hub.add(tube);
+      // two rails on each face: down-tracks on the spinward face, up-tracks on the antispinward face, so the
+      // spin's sideways push always presses a cabin onto its rails
+      for (const f of [1, -1]) for (const g of [1, -1]) {
+        const o = spinward.clone().multiplyScalar(3.6 * f).addScaledVector(side, 1.3 * g);
+        hub.add(between(top.clone().add(o), bot.clone().add(o), .22, railMat, 5));
+      }
+      HUB.legs.push({ top, dir, L, spinward, night });
+    }
+  }
+  // emergency hatches on the core tube every ~150 m: small lamps
+  const hatchGeo = new THREE.SphereGeometry(.9, 8, 6);
+  const hatchMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(1, .85, .6).multiplyScalar(6) });
+  const nh = Math.floor(HUB.legs[0].L / 150);
+  const hatches = new THREE.InstancedMesh(hatchGeo, hatchMat, HUB.legs.length * nh);
+  const M = new THREE.Matrix4();
+  HUB.legs.forEach((lg, i) => { for (let j = 0; j < nh; j++) {
+    M.makeTranslation(lg.top.clone().addScaledVector(lg.dir, (j + .5) * lg.L / nh).addScaledVector(lg.spinward.clone().cross(lg.dir), 2.6));
+    hatches.setMatrixAt(i * nh + j, M); } });
+  hub.add(hatches);
+  // cabins on the outside rails: pressurised glass capsules for people (lit inside), open platforms for freight.
+  // Three per leg: two going down on the spinward face, one coming up on the antispinward face, at 8 m/s
+  // (a ~4.7 minute ride). Night Side legs carry passengers; sunward legs mostly freight, one workers' cabin.
+  const glass = new THREE.MeshStandardMaterial({ color: 0x9fc8d0, metalness: .2, roughness: .1, transparent: true, opacity: .85,
+    emissive: new THREE.Color(1, .82, .6), emissiveIntensity: 2.5 });
+  const freight = new THREE.MeshStandardMaterial({ color: 0x8a5a3a, metalness: .4, roughness: .6 });
+  HUB.cabins = new THREE.InstancedMesh(new THREE.CapsuleGeometry(2, 4, 4, 12), glass, 48);
+  HUB.freight = new THREE.InstancedMesh(new THREE.BoxGeometry(5, 12, 4), freight, 48);
+  HUB.cabins.frustumCulled = HUB.freight.frustumCulled = false;
+  hub.add(HUB.cabins, HUB.freight);
+  HUB.slots = [];
+  HUB.legs.forEach((lg, i) => {
+    [[1, 0], [1, .5], [-1, .25]].forEach(([down, ph], j) => {
+      const people = lg.night || j === 2;
+      HUB.slots.push({ lg, down, ph: (ph + i * .137) % 1, people });
+    });
+  });
+}
+function animateCabins(t) {
+  const M = new THREE.Matrix4(), q = new THREE.Quaternion(), Y = new THREE.Vector3(0, 1, 0), one = new THREE.Vector3(1, 1, 1);
+  let nc = 0, nf = 0;
+  for (const sl of HUB.slots) {
+    const { lg } = sl;
+    const u = (sl.ph + t * 8 / lg.L) % 1;                        // 8 m/s
+    const d = (sl.down > 0 ? u : 1 - u) * lg.L;
+    const p = lg.top.clone().addScaledVector(lg.dir, d).addScaledVector(lg.spinward, 6.2 * sl.down);
+    q.setFromUnitVectors(Y, lg.dir);
+    M.compose(p, q, one);
+    if (sl.people) HUB.cabins.setMatrixAt(nc++, M); else HUB.freight.setMatrixAt(nf++, M);
+  }
+  HUB.cabins.count = nc; HUB.freight.count = nf;
+  HUB.cabins.instanceMatrix.needsUpdate = HUB.freight.instanceMatrix.needsUpdate = true;
+}
+
+// ------------------------------------------------------------------ main
+(async () => {
+  manifest = await (await fetch(DATA + 'manifest.json')).json();
+  const v = manifest.view;
+  // no sundown filter: plain white sunlight (outside any atmosphere), seen through the water layer
+  sun.color.setRGB(1.0, 0.98, 0.95); mirror.color.setRGB(1.0, 0.98, 0.95);
+  sun.color.multiply(WATER_T0); mirror.color.multiply(WATER_T0);      // ...through the water layer: a faint blue cast
+  // full sun, level with the street (LIGHT_I.sun) and the hub mirror's overhead light (LIGHT_I.mirror): set per frame
+  resetToPainting();
+  buildHub();
+  const k0 = sectorIndex(player.foot), n = manifest.nsec;
+  const order = [...Array(n).keys()].sort((a, b) => {
+    const da = Math.min((a - k0 + n) % n, (k0 - a + n) % n), db = Math.min((b - k0 + n) % n, (k0 - b + n) % n);
+    return da - db;
+  });
+  let done = 0;
+  const propsP = fetchBin('props.bin.gz').then((b) => { buildProps(b); renderer.shadowMap.needsUpdate = true; });
+  const queue = order.slice();
+  const worker = async () => {
+    while (queue.length) {
+      const k = queue.shift();
+      const buf = await fetchBin(manifest.sectors[k].file);
+      sectors[k] = buildSector(manifest.sectors[k], buf);
+      renderer.shadowMap.needsUpdate = true;
+      done++;
+      $('load').textContent = `loading ring sectors ${done}/${n}`;
+    }
+  };
+  await Promise.all([worker(), worker(), worker(), worker(), propsP]);
+  $('load').remove();
+})().catch((e) => { $('load').textContent = 'load failed: ' + e.message; console.error(e); });
+
+Object.assign(window.ring, { player, keys, castFirst, nearby, upAt, step, composer, stars, sun });
+const clock = new THREE.Clock();
+let fpsT = 0, fpsN = 0, fps = 0, lodT = 0;
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  if (manifest) {
+    step(dt);
+    if ((lodT += dt) > 0.5) { lodT = 0; lod(); }
+  }
+  if (spinOn) stars.rotation.x -= SPIN * dt;
+  earthU.uT.value += dt;
+  shimmer.uniforms.uT.value += dt;
+  { const d = dimTarget - SHIELD.uDim.value;       // the film takes ~4 s to switch
+    SHIELD.uDim.value += Math.sign(d) * Math.min(Math.abs(d), dt / 4); }
+  earthU.orbit.rotation.x = -earthU.uT.value * 2 * Math.PI / 5790;          // 96.5 min orbit
+  earthU.globe.rotation.y = 1.2 + earthU.uT.value * 2 * Math.PI / 86164;   // Earth's own day
+  if (HUB.despun) {
+    animateCabins(earthU.uT.value);
+    HUB.despun.rotation.x = stars.rotation.x;   // the despun parts stand still against the sky: turning, seen from the city
+    HUB.glare.color.setRGB(1, .98, .95).multiplyScalar(20 * (1 - .97 * SHIELD.uDim.value));   // dimmed at night
+    HUB.beacons.color.setRGB(1, .2, .15).multiplyScalar(Math.sin(earthU.uT.value * 3) > .6 ? 8 : .3);
+  }
+  renderer.info.reset();
+  composer.render();
+  fpsN++; fpsT += dt;
+  if (fpsT > 0.5) { fps = fpsN / fpsT; fpsN = 0; fpsT = 0; }
+  if (manifest) {
+    const p = player.foot, s = Math.atan2(p.y, R - p.z) * R;
+    const ri = renderer.info.render;
+    $('hud').textContent = `${player.fly ? 'FLY ' + player.flySpeed.toFixed(0) + ' m/s' : 'WALK'}   ring ${(s >= 0 ? s : s + 2 * Math.PI * R).toFixed(0)} m   across ${p.x.toFixed(1)} m   height ${(R - Math.hypot(p.y, AXIS_Z - p.z)).toFixed(1)} m\n${fps.toFixed(0)} fps   ${(ri.triangles / 1e6).toFixed(2)} M tris   ${ri.calls} calls   exposure ${renderer.toneMappingExposure.toFixed(2)}`;
+  }
+});
+</script>
+</body>
+</html>
